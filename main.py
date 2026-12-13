@@ -2,6 +2,9 @@
 Мониторинг новых объявлений на re.kufar.by через curl_cffi (имитация
 TLS/HTTP2-отпечатка настоящего браузера) и уведомления в Telegram.
 
+Для каждого нового объявления бот открывает его страницу и присылает в
+Telegram фотографии (альбомом), заголовок, ссылку и описание.
+
 Проверка запускается автоматически, по внутреннему расписанию (фоновый
 поток). Интервал хранится в файле и переживает перезапуск контейнера.
 Всё управление - командами Telegram-бота:
@@ -18,18 +21,22 @@ TLS/HTTP2-отпечатка настоящего браузера) и увед�
     pip install curl_cffi==0.16.3 beautifulsoup4 pyTelegramBotAPI flask waitress
 """
 
+import html as html_lib
 import json
 import os
+import re
 import time
 import logging
 import threading
 from datetime import datetime
+from urllib.parse import urljoin
 
 from flask import Flask, jsonify
 from curl_cffi import requests as cffi_requests
 from curl_cffi.requests.exceptions import RequestException
 from bs4 import BeautifulSoup
 import telebot
+from telebot.types import InputMediaPhoto
 
 # ---------------------- НАСТРОЙКИ ----------------------
 
@@ -64,6 +71,15 @@ IMPERSONATE_PROFILES = os.environ.get(
     "IMPERSONATE_PROFILES",
     "chrome124,chrome120,chrome110,safari17_0,edge101",
 ).split(",")
+
+# Сколько фото отправлять максимум (Telegram разрешает до 10 в одном альбоме).
+MAX_PHOTOS = max(1, min(int(os.environ.get("MAX_PHOTOS", 10)), 10))
+# Пауза между открытиями страниц объявлений, чтобы не словить бан.
+AD_FETCH_DELAY_SECONDS = float(os.environ.get("AD_FETCH_DELAY_SECONDS", 1.5))
+
+# Лимиты Telegram
+CAPTION_LIMIT = 1024
+MESSAGE_LIMIT = 4096
 
 HEADERS = {
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
@@ -213,7 +229,7 @@ def strategy_raw_links(soup):
     return ad_urls or None
 
 
-def fetch_page():
+def fetch_page(url=TARGET_URL):
     """Пробует запросить страницу под разными профилями браузера,
     пока не получит HTTP 200. Возвращает (html_text, profile_used)
     либо кидает исключение, если все профили провалились."""
@@ -223,7 +239,7 @@ def fetch_page():
         profile = profile.strip()
         try:
             resp = cffi_requests.get(
-                TARGET_URL,
+                url,
                 headers=HEADERS,
                 impersonate=profile,
                 timeout=20,
@@ -270,6 +286,251 @@ def fetch_current_ads():
     return None
 
 
+# ---------------------- РАЗБОР СТРАНИЦЫ ОБЪЯВЛЕНИЯ ----------------------
+
+def _clean_text(text) -> str:
+    """Убирает HTML-теги/сущности и лишние пустые строки."""
+    if not text:
+        return ""
+    text = html_lib.unescape(str(text))
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"</p\s*>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _normalize_image_url(item):
+    """Приводит элемент списка картинок (строка или dict) к полному URL."""
+    if isinstance(item, dict):
+        item = item.get("url") or item.get("src") or item.get("path")
+    if not item or not isinstance(item, str):
+        return None
+    item = item.strip()
+    if item.startswith("//"):
+        return "https:" + item
+    if item.startswith("http"):
+        return item
+    # относительный путь вида "ad/xx/yy.jpg" - картинки Куфара лежат на rms.kufar.by
+    return "https://rms.kufar.by/v1/gallery/" + item.lstrip("/")
+
+
+def _find_ad_in_next_data(data):
+    """В __NEXT_DATA__ ищем самый «полный» словарь с subject/body/images -
+    это и есть само объявление."""
+    best = None
+    best_score = None
+
+    def walk(node):
+        nonlocal best, best_score
+        if isinstance(node, dict):
+            if "subject" in node and ("body" in node or "images" in node):
+                score = ("body" in node, len(node))
+                if best_score is None or score > best_score:
+                    best, best_score = node, score
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(data)
+    return best
+
+
+def _iter_json_ld(soup):
+    for tag in soup.find_all("script", type="application/ld+json"):
+        if not tag.string:
+            continue
+        try:
+            data = json.loads(tag.string)
+        except json.JSONDecodeError:
+            continue
+        stack = [data]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, list):
+                stack.extend(node)
+            elif isinstance(node, dict):
+                yield node
+                stack.extend(v for v in node.values() if isinstance(v, (dict, list)))
+
+
+def _meta(soup, *names):
+    for name in names:
+        tag = soup.find("meta", attrs={"property": name}) or soup.find("meta", attrs={"name": name})
+        if tag and tag.get("content"):
+            return tag["content"]
+    return None
+
+
+def parse_ad(html_text: str) -> dict:
+    """Достаёт со страницы объявления заголовок, описание и фото.
+    Источники по очереди: __NEXT_DATA__ -> JSON-LD -> og:/meta-теги ->
+    (для фото) прямые ссылки на rms.kufar.by."""
+    soup = BeautifulSoup(html_text, "html.parser")
+    title, description, images = "", "", []
+
+    # 1) __NEXT_DATA__
+    tag = soup.find("script", id="__NEXT_DATA__")
+    if tag and tag.string:
+        try:
+            ad = _find_ad_in_next_data(json.loads(tag.string))
+        except json.JSONDecodeError:
+            ad = None
+        if ad:
+            title = _clean_text(ad.get("subject"))
+            description = _clean_text(ad.get("body") or ad.get("body_short"))
+            for item in ad.get("images") or []:
+                u = _normalize_image_url(item)
+                if u:
+                    images.append(u)
+
+    # 2) JSON-LD
+    if not (title and description and images):
+        for node in _iter_json_ld(soup):
+            if not title and node.get("name"):
+                title = _clean_text(node.get("name"))
+            if not description and node.get("description"):
+                description = _clean_text(node.get("description"))
+            if not images and node.get("image"):
+                raw = node["image"]
+                for item in (raw if isinstance(raw, list) else [raw]):
+                    u = _normalize_image_url(item)
+                    if u:
+                        images.append(u)
+
+    # 3) og:/meta
+    if not title:
+        title = _clean_text(_meta(soup, "og:title", "twitter:title")
+                            or (soup.title.string if soup.title else ""))
+    if not description:
+        description = _clean_text(_meta(soup, "og:description", "description", "twitter:description"))
+    if not images:
+        for t in soup.find_all("meta", attrs={"property": "og:image"}):
+            u = _normalize_image_url(t.get("content"))
+            if u:
+                images.append(u)
+
+    # 4) последний шанс для фото - любые прямые ссылки на картинки Куфара
+    if not images:
+        found = re.findall(r"https://[a-z0-9.\-]*kufar\.by/[^\"'\s\\<>]+?\.(?:jpg|jpeg|png|webp)",
+                           html_text, flags=re.I)
+        images = [u for u in found if "gallery" in u or "adim" in u]
+
+    # убираем дубликаты, сохраняя порядок
+    seen_urls, unique = set(), []
+    for u in images:
+        if u not in seen_urls:
+            seen_urls.add(u)
+            unique.append(u)
+
+    return {"title": title, "description": description, "images": unique[:MAX_PHOTOS]}
+
+
+# ---------------------- ОТПРАВКА В TELEGRAM ----------------------
+
+def _truncate(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _split_text(text: str, limit: int = MESSAGE_LIMIT):
+    """Режет длинный текст на части по границам абзацев/строк/слов."""
+    parts = []
+    while len(text) > limit:
+        cut = max(text.rfind("\n\n", 0, limit), text.rfind("\n", 0, limit), text.rfind(" ", 0, limit))
+        if cut < limit // 2:
+            cut = limit
+        parts.append(text[:cut].rstrip())
+        text = text[cut:].lstrip()
+    if text:
+        parts.append(text)
+    return parts
+
+
+def _download_image(url: str):
+    """Скачиваем картинку сами (если Telegram не смог забрать её по ссылке)."""
+    try:
+        resp = cffi_requests.get(
+            url,
+            headers={"Referer": "https://re.kufar.by/"},
+            impersonate=IMPERSONATE_PROFILES[0].strip(),
+            timeout=20,
+        )
+        if resp.status_code == 200 and resp.content:
+            return resp.content
+        log.warning("Картинка %s: HTTP %d", url, resp.status_code)
+    except Exception as e:
+        log.warning("Не удалось скачать картинку %s: %s", url, e)
+    return None
+
+
+def _send_photo_batch(photos, caption: str):
+    """photos - список URL или байтов. Подпись ставится на первое фото."""
+    if len(photos) == 1:
+        bot.send_photo(TELEGRAM_CHAT_ID, photos[0], caption=caption)
+    else:
+        media = [
+            InputMediaPhoto(p, caption=caption if i == 0 else None)
+            for i, p in enumerate(photos)
+        ]
+        bot.send_media_group(TELEGRAM_CHAT_ID, media)
+
+
+def send_photos(urls, caption: str) -> bool:
+    """Сначала пробуем отдать Telegram ссылки; если не вышло - скачиваем
+    сами и отправляем файлами. True, если фото ушли."""
+    try:
+        _send_photo_batch(urls, caption)
+        return True
+    except Exception as e:
+        log.warning("Telegram не принял фото по ссылкам (%s), скачиваю сам.", e)
+
+    files = [d for d in (_download_image(u) for u in urls) if d]
+    if not files:
+        return False
+    try:
+        _send_photo_batch(files, caption)
+        return True
+    except Exception as e:
+        log.error("Не удалось отправить фото файлами: %s", e)
+        return False
+
+
+def send_ad(url: str) -> bool:
+    """Открывает страницу объявления и шлёт в Telegram: фото (альбом) с
+    заголовком и ссылкой в подписи, затем описание. Если страницу разобрать
+    не получилось - шлёт хотя бы ссылку. True, если что-то ушло в Telegram."""
+    ad = None
+    try:
+        page_url = urljoin("https://re.kufar.by", url)
+        html_text, _ = fetch_page(page_url)
+        ad = parse_ad(html_text)
+    except Exception as e:
+        log.warning("Не удалось открыть/разобрать объявление %s: %s", url, e)
+
+    try:
+        if not ad or not (ad["title"] or ad["description"] or ad["images"]):
+            bot.send_message(TELEGRAM_CHAT_ID, f"Новое объявление:\n{url}")
+            return True
+
+        head = f"{ad['title'] or 'Новое объявление'}\n{url}"
+        caption = _truncate(head, CAPTION_LIMIT)
+
+        photos_sent = bool(ad["images"]) and send_photos(ad["images"], caption)
+        if not photos_sent:
+            bot.send_message(TELEGRAM_CHAT_ID, _truncate(head, MESSAGE_LIMIT))
+
+        if ad["description"]:
+            for chunk in _split_text(ad["description"]):
+                bot.send_message(TELEGRAM_CHAT_ID, chunk)
+        return True
+    except Exception as e:
+        log.error("Не удалось отправить объявление %s в Telegram: %s", url, e)
+        return False
+
+
 def check_once() -> dict:
     """Одна проверка. Возвращает dict с результатом - используется и
     HTTP-эндпоинтом, и командой /check, и фоновым расписанием."""
@@ -301,15 +562,18 @@ def check_once() -> dict:
 
         new_ads = [url for url in current_ads if url not in seen]
 
+        failed = []
         if new_ads:
             log.info("Найдено новых объявлений: %d", len(new_ads))
-            for url in new_ads:
-                try:
-                    bot.send_message(TELEGRAM_CHAT_ID, f"Новое объявление:\n{url}")
-                except Exception as e:
-                    log.error("Не удалось отправить сообщение в Telegram: %s", e)
+            for i, url in enumerate(new_ads):
+                if i:
+                    time.sleep(AD_FETCH_DELAY_SECONDS)
+                if not send_ad(url):
+                    failed.append(url)
 
-        save_seen_ids(seen.union(current_ads))
+        # Недоставленные объявления не помечаем как «виденные» -
+        # бот попробует отправить их снова при следующей проверке.
+        save_seen_ids(seen.union(u for u in current_ads if u not in failed))
 
         result = {
             "status": "ok",
