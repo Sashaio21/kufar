@@ -75,11 +75,15 @@ IMPERSONATE_PROFILES = os.environ.get(
 # Сколько фото отправлять максимум (Telegram разрешает до 10 в одном альбоме).
 MAX_PHOTOS = max(1, min(int(os.environ.get("MAX_PHOTOS", 10)), 10))
 # Пауза между открытиями страниц объявлений, чтобы не словить бан.
-AD_FETCH_DELAY_SECONDS = float(os.environ.get("AD_FETCH_DELAY_SECONDS", 1.5))
+AD_FETCH_DELAY_SECONDS = float(os.environ.get("AD_FETCH_DELAY_SECONDS", 3))
 
 # Лимиты Telegram
 CAPTION_LIMIT = 1024
 MESSAGE_LIMIT = 4096
+
+# Куда складывать HTML страницы, которую не удалось разобрать (для отладки).
+DEBUG_HTML_FILE = os.path.join(os.path.dirname(os.path.abspath(
+    os.environ.get("STATE_FILE", "monitor_state.json"))), "last_failed_ad.html")
 
 HEADERS = {
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
@@ -303,7 +307,9 @@ def _clean_text(text) -> str:
 
 def _normalize_image_url(item):
     """Приводит элемент списка картинок (строка или dict) к полному URL."""
+    yams = False
     if isinstance(item, dict):
+        yams = bool(item.get("yams_storage"))
         item = item.get("url") or item.get("src") or item.get("path")
     if not item or not isinstance(item, str):
         return None
@@ -312,8 +318,57 @@ def _normalize_image_url(item):
         return "https:" + item
     if item.startswith("http"):
         return item
-    # относительный путь вида "ad/xx/yy.jpg" - картинки Куфара лежат на rms.kufar.by
+    # Относительный путь - это лишь предположение о формате ссылки Куфара.
+    # Если на странице есть og:image, ссылки строятся по его образцу (см.
+    # _images_from_og_template), а этот вариант остаётся запасным.
+    if yams:
+        return "https://yams.kufar.by/api/v1/kufar-ads/images/" + item.lstrip("/") + "?rule=gallery"
     return "https://rms.kufar.by/v1/gallery/" + item.lstrip("/")
+
+
+_EXT_RE = re.compile(r"\.[a-z0-9]{3,4}$", re.I)
+
+
+def _item_key_variants(item) -> dict:
+    """Разные «ключи» картинки (путь, id, имя файла, с расширением и без),
+    по которым её можно найти внутри готовой ссылки."""
+    out = {}
+    values = {}
+    if isinstance(item, dict):
+        for field in ("path", "id", "url", "src"):
+            if isinstance(item.get(field), str) and item[field]:
+                values[field] = item[field]
+    elif isinstance(item, str) and item:
+        values["str"] = item
+    for field, v in values.items():
+        base = v.rsplit("/", 1)[-1]
+        out[field] = v
+        out[field + ":noext"] = _EXT_RE.sub("", v)
+        out[field + ":base"] = base
+        out[field + ":basenoext"] = _EXT_RE.sub("", base)
+    return {k: v for k, v in out.items() if len(v) >= 5}
+
+
+def _images_from_og_template(raw_items, og_image):
+    """og:image - гарантированно рабочая ссылка на одно из фото. Находим в
+    ней ключ картинки (путь/id/имя файла) и по тому же шаблону строим
+    ссылки на остальные фото объявления. Возвращает список URL или None."""
+    if not og_image or not raw_items:
+        return None
+    variants = [_item_key_variants(it) for it in raw_items]
+    kinds = []
+    for v in variants:
+        for k in v:
+            if k not in kinds:
+                kinds.append(k)
+    for kind in kinds:
+        for v in variants:
+            val = v.get(kind)
+            if val and val in og_image:
+                template = og_image.replace(val, "\0", 1)
+                urls = [template.replace("\0", w[kind]) for w in variants if kind in w]
+                return urls or None
+    return None
 
 
 def _find_ad_in_next_data(data):
@@ -371,6 +426,8 @@ def parse_ad(html_text: str) -> dict:
     (для фото) прямые ссылки на rms.kufar.by."""
     soup = BeautifulSoup(html_text, "html.parser")
     title, description, images = "", "", []
+    raw_items = []
+    og_image = _normalize_image_url(_meta(soup, "og:image", "twitter:image"))
 
     # 1) __NEXT_DATA__
     tag = soup.find("script", id="__NEXT_DATA__")
@@ -382,10 +439,15 @@ def parse_ad(html_text: str) -> dict:
         if ad:
             title = _clean_text(ad.get("subject"))
             description = _clean_text(ad.get("body") or ad.get("body_short"))
-            for item in ad.get("images") or []:
-                u = _normalize_image_url(item)
-                if u:
-                    images.append(u)
+            raw_items = ad.get("images") or []
+            templated = _images_from_og_template(raw_items, og_image)
+            if templated:
+                images = templated
+            else:
+                for item in raw_items:
+                    u = _normalize_image_url(item)
+                    if u:
+                        images.append(u)
 
     # 2) JSON-LD
     if not (title and description and images):
@@ -412,12 +474,14 @@ def parse_ad(html_text: str) -> dict:
             u = _normalize_image_url(t.get("content"))
             if u:
                 images.append(u)
+    # og:image всегда идёт первым, если его нет в списке
+    if og_image and og_image not in images:
+        images.insert(0, og_image)
 
     # 4) последний шанс для фото - любые прямые ссылки на картинки Куфара
     if not images:
-        found = re.findall(r"https://[a-z0-9.\-]*kufar\.by/[^\"'\s\\<>]+?\.(?:jpg|jpeg|png|webp)",
-                           html_text, flags=re.I)
-        images = [u for u in found if "gallery" in u or "adim" in u]
+        found = re.findall(r"https://[a-z0-9.\-]*kufar\.by/[^\"'\s\\<>]+", html_text, flags=re.I)
+        images = [u for u in found if re.search(r"gallery|adim|/images/|rule=", u)]
 
     # убираем дубликаты, сохраняя порядок
     seen_urls, unique = set(), []
@@ -426,7 +490,8 @@ def parse_ad(html_text: str) -> dict:
             seen_urls.add(u)
             unique.append(u)
 
-    return {"title": title, "description": description, "images": unique[:MAX_PHOTOS]}
+    return {"title": title, "description": description,
+            "images": unique[:MAX_PHOTOS], "og_image": og_image}
 
 
 # ---------------------- ОТПРАВКА В TELEGRAM ----------------------
@@ -503,12 +568,25 @@ def send_ad(url: str) -> bool:
     заголовком и ссылкой в подписи, затем описание. Если страницу разобрать
     не получилось - шлёт хотя бы ссылку. True, если что-то ушло в Telegram."""
     ad = None
-    try:
-        page_url = urljoin("https://re.kufar.by", url)
-        html_text, _ = fetch_page(page_url)
-        ad = parse_ad(html_text)
-    except Exception as e:
-        log.warning("Не удалось открыть/разобрать объявление %s: %s", url, e)
+    page_url = urljoin("https://re.kufar.by", url)
+    for attempt in range(1, 4):
+        try:
+            html_text, _ = fetch_page(page_url)
+            ad = parse_ad(html_text)
+            if ad["title"] or ad["description"] or ad["images"]:
+                break
+            log.warning("Объявление %s: страница открылась, но данные не найдены "
+                        "(попытка %d). HTML сохранён в %s.", url, attempt, DEBUG_HTML_FILE)
+            try:
+                with open(DEBUG_HTML_FILE, "w", encoding="utf-8") as f:
+                    f.write(html_text)
+            except OSError:
+                pass
+        except Exception as e:
+            log.warning("Объявление %s: не удалось открыть страницу (попытка %d): %s",
+                        url, attempt, e)
+        if attempt < 3:
+            time.sleep(3 * attempt)
 
     try:
         if not ad or not (ad["title"] or ad["description"] or ad["images"]):
@@ -519,7 +597,11 @@ def send_ad(url: str) -> bool:
         caption = _truncate(head, CAPTION_LIMIT)
 
         photos_sent = bool(ad["images"]) and send_photos(ad["images"], caption)
+        if not photos_sent and ad.get("og_image") and ad["images"] != [ad["og_image"]]:
+            log.warning("Фото из списка не ушли, пробую только og:image: %s", ad["og_image"])
+            photos_sent = send_photos([ad["og_image"]], caption)
         if not photos_sent:
+            log.warning("Фото объявления %s отправить не удалось. Ссылки: %s", url, ad["images"])
             bot.send_message(TELEGRAM_CHAT_ID, _truncate(head, MESSAGE_LIMIT))
 
         if ad["description"]:
