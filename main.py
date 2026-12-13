@@ -75,7 +75,7 @@ IMPERSONATE_PROFILES = os.environ.get(
 # Сколько фото отправлять максимум (Telegram разрешает до 10 в одном альбоме).
 MAX_PHOTOS = max(1, min(int(os.environ.get("MAX_PHOTOS", 10)), 10))
 # Пауза между открытиями страниц объявлений, чтобы не словить бан.
-AD_FETCH_DELAY_SECONDS = float(os.environ.get("AD_FETCH_DELAY_SECONDS", 3))
+AD_FETCH_DELAY_SECONDS = float(os.environ.get("AD_FETCH_DELAY_SECONDS", 5))
 
 # Лимиты Telegram
 CAPTION_LIMIT = 1024
@@ -233,6 +233,14 @@ def strategy_raw_links(soup):
     return ad_urls or None
 
 
+class RateLimitError(RuntimeError):
+    """Сайт ответил HTTP 429 (слишком много запросов)."""
+
+    def __init__(self, retry_after=None):
+        super().__init__("HTTP 429 (слишком частые запросы)")
+        self.retry_after = retry_after
+
+
 def fetch_page(url=TARGET_URL):
     """Пробует запросить страницу под разными профилями браузера,
     пока не получит HTTP 200. Возвращает (html_text, profile_used)
@@ -257,6 +265,11 @@ def fetch_page(url=TARGET_URL):
         if resp.status_code == 200:
             log.info("Профиль %s сработал (HTTP 200).", profile)
             return resp.text, profile
+
+        if resp.status_code == 429:
+            # Смена профиля тут не поможет - только добавит запросов.
+            retry_after = resp.headers.get("Retry-After")
+            raise RateLimitError(int(retry_after) if retry_after and retry_after.isdigit() else None)
 
         log.warning(
             "Профиль %s: сайт ответил HTTP %d, пробую следующий профиль.",
@@ -349,6 +362,52 @@ def _item_key_variants(item) -> dict:
     return {k: v for k, v in out.items() if len(v) >= 5}
 
 
+_PREFERRED_IMAGE_GROUPS = ("gallery", "listings", "thumbnails")
+
+
+def _gather_image_refs(node):
+    """Из произвольной вложенной структуры собирает «ссылки» на фото:
+    строки-пути/URL и словари с path/url/src."""
+    refs = []
+    if isinstance(node, str):
+        if len(node) >= 5 and not node.endswith("/") and ("/" in node or "." in node):
+            refs.append(node)
+    elif isinstance(node, dict):
+        if any(k in node for k in ("path", "url", "src")):
+            refs.append(node)
+        else:
+            for v in node.values():
+                refs.extend(_gather_image_refs(v))
+    elif isinstance(node, list):
+        for v in node:
+            refs.extend(_gather_image_refs(v))
+    return refs
+
+
+def _extract_ad_images(images_node, og_image):
+    """ad["images"] может быть списком или словарём вида
+    {gallery: [...], listings: [...], thumbnails: [...]}. Берём самую крупную
+    группу, где что-то нашлось, и приводим к полным URL."""
+    if isinstance(images_node, dict):
+        groups = [images_node[k] for k in _PREFERRED_IMAGE_GROUPS if k in images_node]
+        groups += [v for k, v in images_node.items() if k not in _PREFERRED_IMAGE_GROUPS]
+    else:
+        groups = [images_node]
+
+    refs = []
+    for g in groups:
+        refs = _gather_image_refs(g)
+        if refs:
+            break
+    if not refs:
+        return []
+
+    templated = _images_from_og_template(refs, og_image)
+    if templated:
+        return templated
+    return [u for u in (_normalize_image_url(r) for r in refs) if u]
+
+
 def _images_from_og_template(raw_items, og_image):
     """og:image - гарантированно рабочая ссылка на одно из фото. Находим в
     ней ключ картинки (путь/id/имя файла) и по тому же шаблону строим
@@ -426,7 +485,7 @@ def parse_ad(html_text: str) -> dict:
     (для фото) прямые ссылки на rms.kufar.by."""
     soup = BeautifulSoup(html_text, "html.parser")
     title, description, images = "", "", []
-    raw_items = []
+    images_debug = None
     og_image = _normalize_image_url(_meta(soup, "og:image", "twitter:image"))
 
     # 1) __NEXT_DATA__
@@ -439,15 +498,9 @@ def parse_ad(html_text: str) -> dict:
         if ad:
             title = _clean_text(ad.get("subject"))
             description = _clean_text(ad.get("body") or ad.get("body_short"))
-            raw_items = ad.get("images") or []
-            templated = _images_from_og_template(raw_items, og_image)
-            if templated:
-                images = templated
-            else:
-                for item in raw_items:
-                    u = _normalize_image_url(item)
-                    if u:
-                        images.append(u)
+            images_node = ad.get("images")
+            images_debug = images_node
+            images = _extract_ad_images(images_node, og_image)
 
     # 2) JSON-LD
     if not (title and description and images):
@@ -491,7 +544,8 @@ def parse_ad(html_text: str) -> dict:
             unique.append(u)
 
     return {"title": title, "description": description,
-            "images": unique[:MAX_PHOTOS], "og_image": og_image}
+            "images": unique[:MAX_PHOTOS], "og_image": og_image,
+            "images_debug": images_debug}
 
 
 # ---------------------- ОТПРАВКА В TELEGRAM ----------------------
@@ -563,13 +617,18 @@ def send_photos(urls, caption: str) -> bool:
         return False
 
 
+deferred_count = {}   # url -> сколько раз отправку отложили из-за HTTP 429
+
+
 def send_ad(url: str) -> bool:
     """Открывает страницу объявления и шлёт в Telegram: фото (альбом) с
     заголовком и ссылкой в подписи, затем описание. Если страницу разобрать
     не получилось - шлёт хотя бы ссылку. True, если что-то ушло в Telegram."""
     ad = None
+    rate_limited = False
     page_url = urljoin("https://re.kufar.by", url)
     for attempt in range(1, 4):
+        wait = 3 * attempt
         try:
             html_text, _ = fetch_page(page_url)
             ad = parse_ad(html_text)
@@ -582,11 +641,33 @@ def send_ad(url: str) -> bool:
                     f.write(html_text)
             except OSError:
                 pass
+        except RateLimitError as e:
+            rate_limited = True
+            wait = min(max(e.retry_after or 0, 20 * attempt), 120)
+            log.warning("Объявление %s: сайт просит притормозить (HTTP 429, попытка %d), "
+                        "жду %d сек.", url, attempt, wait)
         except Exception as e:
             log.warning("Объявление %s: не удалось открыть страницу (попытка %d): %s",
                         url, attempt, e)
         if attempt < 3:
-            time.sleep(3 * attempt)
+            time.sleep(wait)
+
+    has_data = bool(ad and (ad["title"] or ad["description"] or ad["images"]))
+    if not has_data and rate_limited and deferred_count.get(url, 0) < 3:
+        # Не шлём голую ссылку - объявление останется «невиденным», и бот
+        # повторит попытку со всеми фото при следующей проверке.
+        deferred_count[url] = deferred_count.get(url, 0) + 1
+        log.warning("Объявление %s отложено до следующей проверки (%d/3).", url, deferred_count[url])
+        return False
+    deferred_count.pop(url, None)
+
+    if ad and len(ad["images"]) < 2:
+        try:
+            dbg = json.dumps(ad.get("images_debug"), ensure_ascii=False)[:1500]
+        except (TypeError, ValueError):
+            dbg = repr(ad.get("images_debug"))[:1500]
+        log.warning("Объявление %s: найдено фото: %d. Содержимое поля images со страницы: %s",
+                    url, len(ad["images"]), dbg)
 
     try:
         if not ad or not (ad["title"] or ad["description"] or ad["images"]):
